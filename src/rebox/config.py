@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 SANDBOX_HOME = "/home/sandbox"
+# Shell prompt of the sandboxes ({name}: environment name; bash escapes allowed).
+DEFAULT_PROMPT = r"({name}) \w\$ "
 WORKSPACE_TARGET = "/rebox"
 ENV_FILE = "rebox.toml"
 LOCK_FILE = "rebox.lock.toml"
@@ -53,7 +55,7 @@ def _xdg_dir(var: str, fallback: str) -> Path:
 
 REGISTRY_HEADER = """\
 # Environments known to rebox: name = "directory holding its rebox.toml".
-# Managed by `rebox new`, `rebox register`, `rebox unregister` and `rebox unpack`.
+# Managed by `rebox new`, `rebox register`, `rebox remove` and `rebox unpack`.
 """
 
 
@@ -122,7 +124,7 @@ class UserConfig:
         envs = self.environments()
         if name in envs and envs[name] != directory:
             raise ConfigError(f"An environment named '{name}' is already registered ({envs[name]}); "
-                              "choose another name with --name, or `rebox unregister` it first")
+                              "choose another name with --name, or `rebox remove` it first")
         envs[name] = directory
         self._write_registry(envs)
 
@@ -340,6 +342,7 @@ class SandboxEnv:
     name: str
     dir: Path
     description: str
+    prompt: str
     base_image: str
     requested: list[str]
     recipes: list[Any]  # list[recipes.Recipe], in build order; empty if not resolved
@@ -390,7 +393,7 @@ VALID_NETWORK = {"none", "host", "allowlist"}
 VALID_BACKENDS = {"auto", "apptainer", "systemd-run", "none"}
 VALID_HOME = {"persistent", "ephemeral"}
 VALID_MODES = {"ro", "rw"}
-ENV_KEYS = {"name", "description", "inherit_defaults", "build", "resources", "sources"}
+ENV_KEYS = {"name", "description", "inherit_defaults", "prompt", "build", "resources", "sources"}
 BUILD_KEYS = {"base_image", "default_recipes", "recipes", "recipe_args"}
 RESOURCE_KEYS = {
     "network", "cpus", "memory", "pids", "limits_backend", "home", "writable_tmpfs",
@@ -579,6 +582,7 @@ def load_env(
         name=name,
         dir=env_dir,
         description=data.get("description", ""),
+        prompt=_prompt(data.get("prompt", DEFAULT_PROMPT), name),
         base_image=base_image,
         requested=requested,
         recipes=recipes,
@@ -589,6 +593,12 @@ def load_env(
         changes=changes,
         warnings=warnings,
     )
+
+
+def _prompt(template: Any, name: str) -> str:
+    if not isinstance(template, str):
+        raise ConfigError("prompt must be a string, e.g. '({name}) \\w\\$ '")
+    return template.replace("{name}", name)
 
 
 def list_envs(config: UserConfig) -> dict[str, Path]:

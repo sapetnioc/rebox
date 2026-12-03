@@ -1,6 +1,11 @@
 # rebox user configuration: defaults applied to every environment.
 # Location: $REBOX_CONFIG_DIR, or $XDG_CONFIG_HOME/rebox (~/.config/rebox).
 #
+# Shell prompt of the sandboxes; {name} is replaced by the environment name,
+# bash prompt escapes work (\w: working directory, \u: user, \h: hostname).
+# Environments can override it with their own `prompt = "..."`.
+prompt = '({name}) \w\$ '
+
 # Recipe sources, searched in this order for recipes referenced without a
 # source prefix. Each source holds <recipe>/<version>.toml files.
 #   path = "dir"          local directory (relative to this file's directory)

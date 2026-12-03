@@ -16,6 +16,8 @@ from .run import build_command, limits_backend, run_command, shell_argv
 
 SANDBOX_TEMPLATE = """\
 description = "{description}"
+# Shell prompt ({{name}}: environment name), overrides the user defaults:
+# prompt = '[{{name}}] \\u@\\h:\\w\\$ '
 
 [build]
 # Recipes installed in the image, after the default recipes of the user
@@ -176,9 +178,30 @@ def cmd_register(config: UserConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_unregister(config: UserConfig, args: argparse.Namespace) -> int:
-    path = config.unregister(args.name)
-    print(f"Unregistered '{args.name}' (its files are kept in {path})")
+def cmd_remove(config: UserConfig, args: argparse.Namespace) -> int:
+    envs = config.environments()
+    if args.name not in envs:
+        raise ConfigError(f"No environment named '{args.name}' is registered (see `rebox list`)")
+    directory = envs[args.name]
+    if not args.delete:
+        config.unregister(args.name)
+        print(f"Removed '{args.name}' from the list (its files are kept in {directory})")
+        return 0
+    from .init import delete_env_dir, check_deletable
+    check_deletable(config, directory)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise ConfigError("Refusing to delete files without confirmation: add --yes")
+        answer = input(f"Delete {directory} and everything in it (workspace, image, home)? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes", "o", "oui"):
+            print("Nothing done.")
+            return 1
+    config.unregister(args.name)
+    if directory.exists():
+        delete_env_dir(directory)
+        print(f"Removed '{args.name}' and deleted {directory}")
+    else:
+        print(f"Removed '{args.name}' ({directory} did not exist any more)")
     return 0
 
 
@@ -387,6 +410,30 @@ def cmd_unpack(config: UserConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_container(config: UserConfig, args: argparse.Namespace) -> int:
+    from .container import make_container
+    env = load_env(config, args.name, check_binds=False)
+    notes = make_container(env, output=Path(args.output) if args.output else None, fmt=args.format,
+                           push=args.push, tag=args.tag, include_home=args.include_home,
+                           authfile=args.authfile)
+    for note in notes:
+        print(note)
+    return 0
+
+
+def cmd_login(config: UserConfig, args: argparse.Namespace) -> int:
+    import getpass
+    from .container import login
+    username = args.username or input("Username: ")
+    if args.password_stdin:
+        password = sys.stdin.read().rstrip("\n")
+    else:
+        password = getpass.getpass("Password or token: ")
+    login(args.registry, username=username, password=password, oras=args.oras)
+    print(f"Logged in to {args.registry}" + (" (OCI images and oras://)" if args.oras else ""))
+    return 0
+
+
 def cmd_clean(config: UserConfig, args: argparse.Namespace) -> int:
     env = load_env(config, args.name, check_binds=False)
     clean(env, all_state=args.all)
@@ -429,9 +476,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--name", help="name of the environment (default: its `name` key or directory name)")
     s.set_defaults(func=cmd_register)
 
-    s = sub.add_parser("unregister", help="forget an environment (its files are kept)")
+    s = sub.add_parser("remove", aliases=["rm", "unregister"],
+                       help="remove an environment from the list (with --delete, also delete its directory)")
     s.add_argument("name", help="registered name of the environment")
-    s.set_defaults(func=cmd_unregister)
+    s.add_argument("--delete", action="store_true",
+                   help="also delete the environment directory (workspace, image, persistent home)")
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    s.set_defaults(func=cmd_remove)
 
     s = sub.add_parser("migrate", help="import a project made by rebox < 0.6 (rebox-defaults.toml, envs/)")
     s.add_argument("directory", nargs="?", default=".")
@@ -494,6 +545,30 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("directory", nargs="?", help="target directory (default: ./<bundle name>)")
     s.add_argument("--name", help="register the environment under this name (default: its packed name)")
     s.set_defaults(func=cmd_unpack)
+
+    s = sub.add_parser("container", help="turn the whole environment (image + installed workspace) into a "
+                       "container file (SIF, Docker or OCI archive) or push it to a registry")
+    s.add_argument("name", help=ENV_HELP)
+    s.add_argument("-o", "--output", help="output file: .sif (Apptainer), .tar (Docker archive, also "
+                   "for pcocc), .oci.tar (OCI archive)")
+    s.add_argument("--format", help="sif, docker-archive or oci-archive (aliases: apptainer, docker, "
+                   "pcocc, podman, oci); default: from the output file name")
+    s.add_argument("--push", metavar="REFERENCE",
+                   help="push to a registry: REGISTRY/REPOSITORY[:TAG] for an OCI image (Docker Hub, "
+                   "ghcr.io, registry.gitlab.com, quay.io, a Forgejo/Gitea host...), or oras://... "
+                   "for the SIF file")
+    s.add_argument("--tag", help="image tag in archives (default: the tag of --push, or latest)")
+    s.add_argument("--include-home", action="store_true",
+                   help="include the persistent home directory (may contain secrets)")
+    s.add_argument("--authfile", help="credentials file for --push (default: the one of `rebox login`)")
+    s.set_defaults(func=cmd_container)
+
+    s = sub.add_parser("login", help="store the credentials of a container registry (for container --push)")
+    s.add_argument("registry", help="e.g. docker.io, ghcr.io, registry.gitlab.com, quay.io, codeberg.org")
+    s.add_argument("-u", "--username")
+    s.add_argument("--password-stdin", action="store_true", help="read the password or token from stdin")
+    s.add_argument("--oras", action="store_true", help="also log Apptainer in, for oras:// pushes")
+    s.set_defaults(func=cmd_login)
 
     s = sub.add_parser("clean", help="remove the built image")
     s.add_argument("name", help=ENV_HELP)

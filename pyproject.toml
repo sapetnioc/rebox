@@ -1,6 +1,6 @@
 [project]
 name = "rebox"
-version = "0.6.0"
+version = "0.7.0"
 description = "rebox (research sandbox): rootless sandbox environments built from reusable recipes, Apptainer and Pixi"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,7 +11,7 @@ classifiers = [
     "Topic :: Security",
 ]
 # rebox is distributed as a conda package: all its runtime dependencies
-# (tomli-w, apptainer, squashfs-tools, git) are conda packages,
+# (tomli-w, apptainer, squashfs-tools, git, skopeo) are conda packages,
 # declared in [tool.pixi.package.run-dependencies] below. Declaring them here
 # would make Pixi resolve them from PyPI (and need the conda/PyPI name mapping,
 # fetched from the internet).
@@ -56,6 +56,7 @@ apptainer = ">=1.3"
 squashfs-tools = "*"
 tomli-w = ">=1.0"
 git = "*"
+skopeo = "*"
 
 [tool.pixi.tasks]
 rebox = { cmd = "python -m rebox", env = { PYTHONPATH = "$PIXI_PROJECT_ROOT/src" } }
@@ -87,6 +88,7 @@ tomli-w = ">=1.0"
 apptainer = ">=1.3"
 squashfs-tools = "*"
 git = "*"
+skopeo = "*"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

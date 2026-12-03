@@ -7,7 +7,7 @@ combined with a **Pixi workspace** in which you can keep installing conda
 packages after the sandbox starts.
 
 The only requirement on the host is [Pixi](https://pixi.sh). rebox is a conda
-package; its dependencies (Python, Apptainer, squashfs-tools, git)
+package; its dependencies (Python, Apptainer, squashfs-tools, git, skopeo)
 come from conda-forge.
 
 ## Installation
@@ -49,6 +49,9 @@ rebox run my-env -- python x.py
 rebox export my-env -o ../my-env-spec  # reproducible configuration
 rebox pack my-env                      # offline bundle
 rebox unpack my-env-bundle.tar         # redeploy and register it (on another machine)
+rebox container my-env -o my-env.sif   # the whole environment as a container (.sif, .tar…)
+rebox container my-env --push ghcr.io/me/my-env:1   # ... or pushed to a registry
+rebox remove my-env [--delete]         # forget it (and delete its directory)
 ```
 
 Every command taking an environment accepts its registered name or the path
@@ -98,9 +101,13 @@ my-env/
 ```
 
 `rebox new` creates and registers one; `rebox register DIR [--name NAME]`
-registers an existing directory (an export, a git checkout…), `rebox
-unregister NAME` forgets it without deleting anything. `rebox list` shows the
-registered environments with their directories.
+registers an existing directory (an export, a git checkout…). `rebox remove
+NAME` (alias `rm`, `unregister`) removes it from the list and keeps its files;
+with `--delete` it also deletes the environment directory (workspace, image,
+persistent home) after asking for confirmation (`--yes` to skip it). rebox
+refuses to delete a directory without `rebox.toml`, your home or one holding
+other environments. `rebox list` shows the registered environments with their
+directories.
 
 Relative paths are relative to the file that contains them: the configuration
 directory for `defaults.toml`, the environment directory for `rebox.toml`.
@@ -577,6 +584,16 @@ group is enabled by default) or `--network host` (then pass your proxy through
 `rebox run NAME -- CMD` runs `CMD` through `pixi run` in the workspace;
 add `--no-pixi` to run it directly.
 
+The shell prompt shows the environment name instead of Apptainer's
+`Apptainer>`. It is set by `prompt` in `defaults.toml` and can be overridden
+in an environment's `rebox.toml` (a top-level key, before the tables);
+`{name}` is replaced by the environment name and bash escapes work:
+
+```toml
+prompt = '({name}) \w\$ '              # default: (my-env) /rebox$
+prompt = '[{name}] \u@\h:\w\$ '        # [my-env] me@rebox:/rebox$
+```
+
 ## Reproducing an environment on another machine
 
 The environment's `rebox.lock.toml` pins every recipe (source, version, sha256, git
@@ -631,6 +648,53 @@ manifest and the image checksum, extracts the bundle into a new directory
 registers it (under another name with `--name NAME`). It prints a note if the
 bundle was made with a different rebox version. Bundles made by rebox < 0.6
 are still accepted.
+
+## Standalone containers
+
+`rebox container` turns the whole environment into one container image: the
+built image plus the installed Pixi workspace (in `/rebox`, ready offline), the
+resolved configuration and lock (in `/opt/rebox`) and, with `--include-home`,
+the persistent home (it may contain credentials). The image starts the same
+shell as `rebox shell`, with the same prompt and environment variables, in
+`/rebox`. The format follows the output name, or `--format`:
+
+```
+rebox container NAME -o NAME.sif             # Apptainer/Singularity image: apptainer run NAME.sif
+rebox container NAME -o NAME.tar             # Docker archive: docker load / podman load -i NAME.tar
+rebox container NAME -o NAME.oci.tar         # OCI archive: podman load, skopeo copy oci-archive:...
+rebox container NAME -o NAME.tar --format pcocc   # = docker-archive
+```
+
+pcocc imports both: `pcocc-rs image import docker-archive:NAME.tar NAME`
+(recommended) or `pcocc-rs image import sif:NAME.sif NAME` (SIF support is
+limited in pcocc).
+
+To push the image to a registry, log in once (a token is usually needed as
+password), then give the image reference:
+
+```
+rebox login ghcr.io -u ME                          # asks for the password / token
+rebox container NAME --push ghcr.io/ME/NAME:1.0    # OCI image: docker run -it ghcr.io/ME/NAME:1.0
+rebox container NAME --push oras://ghcr.io/ME/NAME-sif:1.0   # the SIF file, for `apptainer pull oras://...`
+```
+
+OCI images are pushed with skopeo, so any registry implementing the OCI
+distribution API works: Docker Hub (`docker.io/ME/NAME` or `ME/NAME`), GitHub
+(`ghcr.io/ME/NAME`), GitLab (`registry.gitlab.com/GROUP/PROJECT/NAME`), Quay
+(`quay.io/ME/NAME`), Forgejo and Gitea (`HOST/OWNER/NAME`, e.g.
+`codeberg.org/ME/NAME`, with an access token having the package scope), Harbor,
+Nexus… `rebox login` stores credentials where skopeo, podman and buildah read
+them (`$XDG_RUNTIME_DIR/containers/auth.json`); `--authfile FILE` uses another
+file, e.g. `~/.docker/config.json`. `rebox login --oras` also logs Apptainer in,
+for `oras://` pushes. `--password-stdin` reads the password from standard
+input (for scripts).
+
+Nothing of this needs root, FUSE or a container runtime: the image is
+extracted with `unsquashfs`, the OCI image is written by rebox (one layer,
+files owned by root, Apptainer metadata left out) and the SIF by
+`apptainer build`. Resources (binds, network, limits) are not part of an
+image: they are applied by whoever runs the container. Set
+`SOURCE_DATE_EPOCH` to get reproducible file dates in OCI images.
 
 ## Security notes
 

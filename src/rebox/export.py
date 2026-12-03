@@ -15,7 +15,7 @@ import tomli_w
 
 from . import __version__
 from .build import render_def
-from .config import ConfigError, SandboxEnv, check_env_name
+from .config import DEFAULT_PROMPT, ConfigError, SandboxEnv, check_env_name
 from .run import apptainer_bin
 
 
@@ -46,6 +46,7 @@ def resolved_sandbox_toml(env: SandboxEnv) -> dict[str, Any]:
     return {
         "name": env.name,
         "description": env.description,
+        "prompt": env.raw.get("prompt", DEFAULT_PROMPT),
         "inherit_defaults": False,
         "sources": {name: {"path": f"recipes/{name}"} for name in used_sources},
         "build": {

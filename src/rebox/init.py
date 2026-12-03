@@ -151,3 +151,35 @@ def migrate_project(config: UserConfig, project: Path) -> list[str]:
             notes.append(f"check the [sources] of {env_file}: relative paths are now relative "
                          "to the environment directory")
     return notes
+
+
+def check_deletable(config: UserConfig, directory: Path) -> None:
+    """Refuse to delete a directory that is not clearly an environment directory."""
+    directory = directory.resolve()
+    if not directory.exists():
+        return
+    protected = {Path("/"), Path.home().resolve(), config.dir.resolve()}
+    if directory in protected or config.dir.resolve().is_relative_to(directory):
+        raise ConfigError(f"Refusing to delete {directory}")
+    if not (directory / ENV_FILE).is_file():
+        raise ConfigError(f"Refusing to delete {directory}: it holds no {ENV_FILE}")
+    others = [n for n, p in config.environments().items() if p != directory and p.is_relative_to(directory)]
+    if others:
+        raise ConfigError(f"Refusing to delete {directory}: it contains other environments ({', '.join(others)})")
+
+
+def force_rmtree(path: Path) -> None:
+    """``shutil.rmtree`` that also removes read-only directories (image trees, caches)."""
+    def onexc(func, target, _exc):
+        parent = os.path.dirname(target)
+        for p in (parent, target):
+            try:
+                os.chmod(p, 0o700, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                pass
+        func(target)
+    shutil.rmtree(path, onerror=lambda func, target, exc: onexc(func, target, exc))
+
+
+def delete_env_dir(directory: Path) -> None:
+    force_rmtree(directory)

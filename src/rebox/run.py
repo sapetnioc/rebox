@@ -191,6 +191,8 @@ def build_command(
         if res.pids:
             cmd.argv += ["--pids-limit", str(res.pids)]
 
+    for key, value in prompt_env(env).items():
+        cmd.argv += ["--env", f"{key}={value}"]
     for key, value in res.env.items():
         if network == "allowlist" and key.lower() in PROXY_VARS:
             continue  # the allowlist proxy settings above take precedence
@@ -207,9 +209,23 @@ def build_command(
     return cmd
 
 
+def prompt_env(env: SandboxEnv) -> dict[str, str]:
+    """Variables setting the shell prompt of the sandbox.
+
+    Apptainer sets ``PROMPT_COMMAND`` to force its "Apptainer> " prompt after
+    the shell startup files are read: rebox replaces it with its own, which
+    runs once before the first prompt (so it also wins over /etc/bash.bashrc).
+    """
+    return {
+        "PS1": env.prompt,
+        "PROMPT_COMMAND": f"PS1={shlex.quote(env.prompt)}; unset PROMPT_COMMAND",
+    }
+
+
 def shell_argv(env: SandboxEnv) -> list[str]:
     if env.has_recipe("pixi") and (env.workspace / "pixi.toml").is_file():
-        return ["pixi", "shell", "--manifest-path", f"{WORKSPACE_TARGET}/pixi.toml"]
+        # --change-ps1 false: the prompt already shows the environment name
+        return ["pixi", "shell", "--manifest-path", f"{WORKSPACE_TARGET}/pixi.toml", "--change-ps1", "false"]
     return ["/bin/bash", "-l"]
 
 
