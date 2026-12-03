@@ -9,7 +9,7 @@ import pytest
 
 from rebox import hostcaps
 from rebox import run as run_mod
-from rebox.config import ConfigError, Project, load_env
+from rebox.config import ConfigError, UserConfig, load_env
 from rebox.hostcaps import X11_AUTH_TARGET, display_access, detect_display, gpu_args, x11_socket
 from rebox.init import defaults_for_host
 from rebox.run import build_command
@@ -118,18 +118,20 @@ def test_init_enables_what_it_finds(monkeypatch):
 
 
 @pytest.fixture()
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UserConfig:
     monkeypatch.setattr(run_mod, "apptainer_bin", lambda: "apptainer")
     monkeypatch.setattr(run_mod, "user_systemd_available", lambda: False)
     (tmp_path / "recipes" / "base").mkdir(parents=True)
     (tmp_path / "recipes" / "base" / "1.0.0.toml").write_text('post = "true"\n')
-    (tmp_path / "rebox-defaults.toml").write_text(
+    (tmp_path / "defaults.toml").write_text(
         '[sources.local]\npath = "recipes"\n[build]\nbase_image = "docker://debian:12"\n'
         'default_recipes = ["base"]\n[resources]\nnetwork = "allowlist"\ndisplay = true\n'
         '[resources.env]\nDISPLAY = "${DISPLAY:-:9}"\n')
     (tmp_path / "envs" / "e").mkdir(parents=True)
     (tmp_path / "envs" / "e" / "rebox.toml").write_text("")
-    return Project(tmp_path)
+    config = UserConfig(tmp_path)
+    config.register("e", tmp_path / "envs" / "e")
+    return config
 
 
 def test_display_resource_in_command(project, monkeypatch, fake_root):
@@ -145,7 +147,7 @@ def test_display_resource_in_command(project, monkeypatch, fake_root):
 
 
 def test_invalid_values(project):
-    defaults = project.root / "rebox-defaults.toml"
+    defaults = project.defaults_file
     defaults.write_text(defaults.read_text().replace("display = true", 'display = "yes"'))
     with pytest.raises(ConfigError, match="display must be true or false"):
         load_env(project, "e")
@@ -179,7 +181,7 @@ def test_fuse_fallback_and_nested(project, monkeypatch, tmp_path):
 
 
 def test_nested_must_be_boolean(project):
-    defaults = project.root / "rebox-defaults.toml"
+    defaults = project.defaults_file
     defaults.write_text(defaults.read_text().replace("display = true", "nested = 1"))
     with pytest.raises(ConfigError, match="nested must be true or false"):
         load_env(project, "e")

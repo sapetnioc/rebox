@@ -1,13 +1,23 @@
 """Loading and resolving sandbox configuration.
 
-A sandbox environment is resolved from three sources:
+rebox keeps one configuration per user, in ``$REBOX_CONFIG_DIR`` or
+``$XDG_CONFIG_HOME/rebox`` (``~/.config/rebox`` by default)::
 
-1. ``rebox-defaults.toml`` at the project root (unless ``inherit_defaults = false``),
-2. ``envs/<name>/rebox.toml``,
-3. the recipes in ``recipes/`` it references (plus their ``requires``).
+    defaults.toml        recipe sources, resources and recipes of every environment
+    recipes/             the "local" recipe source: <recipe>/<version>.toml
+    environments.toml    registry of the environments: name -> directory
+
+An environment is a directory, anywhere, holding a ``rebox.toml``. It is
+resolved from:
+
+1. ``defaults.toml`` (unless ``inherit_defaults = false``),
+2. the environment's ``rebox.toml``,
+3. the recipes it references (plus their ``requires``).
 
 Tables are deep-merged, scalar values and lists from the environment replace
-the defaults. Named binds can be disabled with ``enabled = false``.
+the defaults. Named binds can be disabled with ``enabled = false``. Relative
+paths are relative to the file that sets them: the configuration directory for
+``defaults.toml``, the environment directory for ``rebox.toml``.
 """
 
 from __future__ import annotations
@@ -23,6 +33,8 @@ from typing import Any
 
 SANDBOX_HOME = "/home/sandbox"
 WORKSPACE_TARGET = "/rebox"
+ENV_FILE = "rebox.toml"
+LOCK_FILE = "rebox.lock.toml"
 
 
 class ConfigError(Exception):
@@ -30,52 +42,152 @@ class ConfigError(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# Project layout
+# User configuration and environment registry
 # --------------------------------------------------------------------------- #
 
 
+def _xdg_dir(var: str, fallback: str) -> Path:
+    value = os.environ.get(var)
+    return Path(value) if value and Path(value).is_absolute() else Path.home() / fallback
+
+
+REGISTRY_HEADER = """\
+# Environments known to rebox: name = "directory holding its rebox.toml".
+# Managed by `rebox new`, `rebox register`, `rebox unregister` and `rebox unpack`.
+"""
+
+
 @dataclass(frozen=True)
-class Project:
-    root: Path
+class UserConfig:
+    """The per-user configuration directory (and the cache of git recipe sources)."""
+
+    dir: Path
+    cache_dir: Path | None = None
+
+    @classmethod
+    def default(cls) -> "UserConfig":
+        config = os.environ.get("REBOX_CONFIG_DIR")
+        cache = os.environ.get("REBOX_CACHE_DIR")
+        return cls(
+            Path(config).expanduser().resolve() if config else _xdg_dir("XDG_CONFIG_HOME", ".config") / "rebox",
+            Path(cache).expanduser().resolve() if cache else _xdg_dir("XDG_CACHE_HOME", ".cache") / "rebox",
+        )
 
     @property
     def defaults_file(self) -> Path:
-        return self.root / "rebox-defaults.toml"
+        return self.dir / "defaults.toml"
 
     @property
     def recipes_dir(self) -> Path:
-        return self.root / "recipes"
+        return self.dir / "recipes"
 
     @property
-    def envs_dir(self) -> Path:
-        return self.root / "envs"
+    def registry_file(self) -> Path:
+        return self.dir / "environments.toml"
 
-    def env_dir(self, name: str) -> Path:
-        return self.envs_dir / name
+    @property
+    def sources_cache(self) -> Path:
+        """Local mirrors of git recipe sources (can be deleted at any time)."""
+        return (self.cache_dir or self.dir / "cache") / "sources"
 
-    @classmethod
-    def discover(cls, start: Path | None = None) -> "Project":
-        """Find the project root (directory holding ``rebox-defaults.toml``)."""
-        for var in ("REBOX_ROOT", "PIXI_PROJECT_ROOT"):
-            value = os.environ.get(var)
-            if value and (Path(value) / "rebox-defaults.toml").is_file():
-                return cls(Path(value).resolve())
-        here = (start or Path.cwd()).resolve()
-        for candidate in (here, *here.parents):
-            if (candidate / "rebox-defaults.toml").is_file():
-                return cls(candidate)
-        for candidate in (here, *here.parents):
-            if (candidate / "defaults.toml").is_file() and (candidate / "envs").is_dir():
-                raise ConfigError(
-                    f"{candidate} looks like a project made by an older rebox: rename "
-                    "defaults.toml to rebox-defaults.toml, envs/*/sandbox.toml to rebox.toml "
-                    "and envs/*/sandbox.lock.toml to rebox.lock.toml"
-                )
-        raise ConfigError(
-            "Could not find a rebox project (no rebox-defaults.toml in the current "
-            "directory or its parents). Create one with `rebox init`, or set "
-            "REBOX_ROOT to point to it."
-        )
+    def exists(self) -> bool:
+        return self.defaults_file.is_file()
+
+    def defaults(self) -> dict[str, Any]:
+        """``defaults.toml``, with relative source paths made relative to the config directory."""
+        if not self.defaults_file.is_file():
+            return {}
+        return _anchor_sources(load_toml(self.defaults_file), self.dir)
+
+    # Registry ---------------------------------------------------------------- #
+    def environments(self) -> dict[str, Path]:
+        if not self.registry_file.is_file():
+            return {}
+        data = load_toml(self.registry_file).get("environments", {})
+        return {str(name): Path(path) for name, path in data.items()}
+
+    def _write_registry(self, envs: dict[str, Path]) -> None:
+        import tomli_w
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.registry_file.with_suffix(".tmp")
+        tmp.write_text(REGISTRY_HEADER + tomli_w.dumps(
+            {"environments": {name: str(path) for name, path in sorted(envs.items())}}))
+        tmp.replace(self.registry_file)
+
+    def register(self, name: str, directory: Path) -> None:
+        check_env_name(name)
+        directory = directory.resolve()
+        if not (directory / ENV_FILE).is_file():
+            raise ConfigError(f"{directory} is not a rebox environment ({ENV_FILE} is missing)")
+        envs = self.environments()
+        if name in envs and envs[name] != directory:
+            raise ConfigError(f"An environment named '{name}' is already registered ({envs[name]}); "
+                              "choose another name with --name, or `rebox unregister` it first")
+        envs[name] = directory
+        self._write_registry(envs)
+
+    def unregister(self, name: str) -> Path:
+        envs = self.environments()
+        if name not in envs:
+            raise ConfigError(f"No environment named '{name}' is registered")
+        path = envs.pop(name)
+        self._write_registry(envs)
+        return path
+
+    def name_of(self, directory: Path) -> str | None:
+        directory = directory.resolve()
+        return next((n for n, p in self.environments().items() if p == directory), None)
+
+    def locate(self, ref: str | Path) -> tuple[str, Path]:
+        """Find an environment from its registered name or its directory."""
+        if isinstance(ref, str):
+            envs = self.environments()
+            if ref in envs:
+                return ref, envs[ref]
+        path = Path(ref).expanduser()
+        if (path / ENV_FILE).is_file():
+            path = path.resolve()
+            return self.name_of(path) or _declared_name(path), path
+        if isinstance(ref, str) and "/" not in ref and ref != ".":
+            hint = ""
+            if (Path.cwd() / "rebox-defaults.toml").is_file():
+                hint = (" This directory is a project made by an older rebox: "
+                        "import it with `rebox migrate .`.")
+            raise ConfigError(f"Unknown environment '{ref}' (see `rebox list`). Use the path of its "
+                              f"directory, or register it with `rebox register DIR`.{hint}")
+        raise ConfigError(f"{path} is not a rebox environment ({ENV_FILE} is missing)")
+
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def check_env_name(name: str) -> str:
+    if not _ENV_NAME_RE.match(name):
+        raise ConfigError(f"Invalid environment name '{name}' (letters, digits, '.', '_' and '-'; "
+                          "no '/')")
+    return name
+
+
+def _declared_name(directory: Path) -> str:
+    """Name of an unregistered environment: its ``name`` key, or its directory name."""
+    try:
+        name = load_toml(directory / ENV_FILE).get("name")
+    except ConfigError:
+        name = None
+    return str(name) if name else directory.name
+
+
+def _anchor_sources(data: dict[str, Any], base: Path) -> dict[str, Any]:
+    """Remember where relative ``sources.*.path`` values come from (before merging)."""
+    sources = data.get("sources")
+    if not isinstance(sources, dict):
+        return data
+    data = dict(data)
+    data["sources"] = {
+        name: ({**spec, "_base": str(base)} if isinstance(spec, dict) and "path" in spec else spec)
+        for name, spec in sources.items()
+    }
+    return data
 
 
 # --------------------------------------------------------------------------- #
@@ -224,8 +336,9 @@ class Resources:
 
 @dataclass
 class SandboxEnv:
-    project: Project
+    config: UserConfig
     name: str
+    dir: Path
     description: str
     base_image: str
     requested: list[str]
@@ -238,10 +351,6 @@ class SandboxEnv:
     warnings: list[str] = field(default_factory=list)
 
     # Paths ----------------------------------------------------------------- #
-    @property
-    def dir(self) -> Path:
-        return self.project.env_dir(self.name)
-
     @property
     def workspace(self) -> Path:
         return self.dir / "workspace"
@@ -268,7 +377,7 @@ class SandboxEnv:
 
     @property
     def lock_file(self) -> Path:
-        return self.dir / "rebox.lock.toml"
+        return self.dir / LOCK_FILE
 
     def has_recipe(self, name: str) -> bool:
         if self.recipes:
@@ -295,18 +404,18 @@ def _check_keys(table: dict[str, Any], allowed: set[str], where: str) -> None:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}; allowed: {sorted(allowed)}")
 
 
-def merged_config(project: Project, name: str) -> dict[str, Any]:
-    env_file = project.env_dir(name) / "rebox.toml"
+def merged_config(config: UserConfig, env_dir: Path) -> dict[str, Any]:
+    env_file = env_dir / ENV_FILE
     if not env_file.is_file():
-        if (project.env_dir(name) / "sandbox.toml").is_file():
-            raise ConfigError(f"Rename {project.env_dir(name)}/sandbox.toml to rebox.toml (and "
+        if (env_dir / "sandbox.toml").is_file():
+            raise ConfigError(f"Rename {env_dir}/sandbox.toml to rebox.toml (and "
                               "sandbox.lock.toml to rebox.lock.toml): file names changed in rebox 0.4")
-        raise ConfigError(f"Environment '{name}' not found ({env_file} is missing)")
-    env_data = load_toml(env_file)
+        raise ConfigError(f"No environment in {env_dir} ({env_file} is missing)")
+    env_data = _anchor_sources(load_toml(env_file), env_dir)
     _check_keys(env_data, ENV_KEYS, str(env_file))
     if env_data.get("inherit_defaults", True):
-        defaults = load_toml(project.defaults_file) if project.defaults_file.is_file() else {}
-        _check_keys(defaults, ENV_KEYS - {"name", "description", "inherit_defaults"}, str(project.defaults_file))
+        defaults = config.defaults()
+        _check_keys(defaults, ENV_KEYS - {"name", "description", "inherit_defaults"}, str(config.defaults_file))
     else:
         defaults = {}
     return deep_merge(defaults, env_data)
@@ -399,8 +508,8 @@ def _parse_resources(data: dict[str, Any], env_dir: Path, warnings: list[str]) -
 
 
 def load_env(
-    project: Project,
-    name: str,
+    config: UserConfig,
+    ref: str | Path,
     *,
     check_binds: bool = True,
     resolve_recipes: bool = True,
@@ -408,20 +517,21 @@ def load_env(
     refresh_all: bool = False,
     fetch: bool = False,
 ) -> SandboxEnv:
-    """Load and resolve an environment.
+    """Load and resolve an environment, given its registered name or its directory.
 
     Recipe versions come from the lock file when it is still valid; ``refresh``
     / ``refresh_all`` pick the newest allowed versions instead (``fetch``
     updates git sources first). With ``resolve_recipes=False`` recipes are not
     loaded at all (enough to run an already built image, and works offline).
     """
-    data = merged_config(project, name)
+    name, env_dir = config.locate(ref)
+    data = merged_config(config, env_dir)
     warnings: list[str] = []
     build = data.get("build", {})
     _check_keys(build, BUILD_KEYS, "[build]")
     base_image = build.get("base_image")
     if not base_image:
-        raise ConfigError("build.base_image is not set (in rebox-defaults.toml or rebox.toml)")
+        raise ConfigError(f"build.base_image is not set (in {config.defaults_file} or {env_dir / ENV_FILE})")
     if base_image.startswith("docker://") and "@sha256:" not in base_image:
         warnings.append(
             f"base_image '{base_image}' is not pinned by digest; builds may differ over time"
@@ -437,11 +547,11 @@ def load_env(
     overrides = build.get("recipe_args", {})
     if resolve_recipes:
         from .recipes import load_sources, read_locked, resolve
-        sources = load_sources(project, sources_config)
+        sources = load_sources(config, sources_config)
         if fetch:
             for source in sources.values():
                 source.fetch()
-        locked = read_locked(project.env_dir(name) / "rebox.lock.toml")
+        locked = read_locked(env_dir / LOCK_FILE)
         resolution = resolve(requested, sources, locked, refresh=refresh, refresh_all=refresh_all)
         recipes, changes = resolution.recipes, resolution.changes
         for name_ in overrides:
@@ -456,7 +566,6 @@ def load_env(
                 args[key] = str(value)
             recipe_args[recipe.name] = args
 
-    env_dir = project.env_dir(name)
     resources_data = data.get("resources", {})
     if not check_binds:
         resources_data = {**resources_data, "binds": {
@@ -466,8 +575,9 @@ def load_env(
     resources = _parse_resources(resources_data, env_dir, warnings)
 
     return SandboxEnv(
-        project=project,
+        config=config,
         name=name,
+        dir=env_dir,
         description=data.get("description", ""),
         base_image=base_image,
         requested=requested,
@@ -481,7 +591,6 @@ def load_env(
     )
 
 
-def list_envs(project: Project) -> list[str]:
-    if not project.envs_dir.is_dir():
-        return []
-    return sorted(p.parent.name for p in project.envs_dir.glob("*/rebox.toml"))
+def list_envs(config: UserConfig) -> dict[str, Path]:
+    """Registered environments: name -> directory."""
+    return config.environments()

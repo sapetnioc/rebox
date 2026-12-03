@@ -1,17 +1,20 @@
+# rebox user configuration: defaults applied to every environment.
+# Location: $REBOX_CONFIG_DIR, or $XDG_CONFIG_HOME/rebox (~/.config/rebox).
+#
 # Recipe sources, searched in this order for recipes referenced without a
 # source prefix. Each source holds <recipe>/<version>.toml files.
-#   path = "dir"          local directory (relative to the project root)
+#   path = "dir"          local directory (relative to this file's directory)
 #   git  = "url"          git repository, with optional ref (branch, tag or
 #                         commit, default "main") and subdir
 #   builtin = true        the recipes shipped with rebox
 # Environments can add sources or disable one with `enabled = false`.
 
-# Your own recipes (created by `rebox init`); listed first so that they can
-# override built-in recipes with the same name.
+# Your own recipes (the recipes/ directory next to this file); listed first
+# so that they can override built-in recipes with the same name.
 [sources.local]
 path = "recipes"
 
-# Recipes shipped with rebox.
+# Recipes shipped with rebox (`rebox list` shows their directory).
 [sources.builtin]
 builtin = true
 
@@ -20,7 +23,7 @@ builtin = true
 # ref = "main"
 # subdir = "recipes"
 
-# Defaults applied to every environment in envs/, unless the environment sets
+# Defaults applied to every environment, unless the environment sets
 # `inherit_defaults = false`. Tables are merged; values set in an environment's
 # rebox.toml override the ones below. A bind defined here can be turned off in
 # an environment with `[resources.binds.<name>] enabled = false`.
@@ -45,7 +48,7 @@ pids = 1024
 # How limits are enforced: "auto" (systemd-run --user if available, otherwise
 # apptainer's --cpus/--memory), "systemd-run", "apptainer" or "none".
 limits_backend = "auto"
-# "persistent": envs/<name>/.state/home is the sandbox home (kept between runs).
+# "persistent": <environment>/.state/home is the sandbox home (kept between runs).
 # "ephemeral": a fresh empty home for every run.
 home = "persistent"
 # Allow writes anywhere in the container filesystem (discarded on exit).
@@ -53,11 +56,11 @@ writable_tmpfs = true
 # Access to the graphical server of the session running rebox (X11 socket and
 # Xauthority, Wayland socket), in every network mode. Any program using the
 # display can read keystrokes and capture other windows: disable it for
-# untrusted software. `rebox init` enables it when it finds a display.
+# untrusted software. Enabled at creation of this file if a display was found.
 display = false
 # GPU access: true (use the GPUs found when the sandbox starts: NVIDIA with
 # --nv, AMD/ROCm with --rocm, other render nodes in /dev/dri), "nvidia",
-# "amd", "dri" or false. `rebox init` enables it when it finds a GPU.
+# "amd", "dri" or false. Enabled at creation of this file if a GPU was found.
 gpu = false
 # Expose /dev/fuse so that rebox (or apptainer) can run sandboxes inside this
 # sandbox, e.g. with the `rebox` recipe. Without it, a nested rebox still works
@@ -71,8 +74,9 @@ hostname = "rebox"
 [resources.env]
 TERM = "${TERM:-xterm-256color}"
 
-# Host paths visible in every sandbox. envs/<name>/workspace is always mounted
-# read-write at /rebox and does not need to be listed.
+# Host paths visible in every sandbox. <environment>/workspace is always
+# mounted read-write at /rebox and does not need to be listed. A relative
+# source is relative to the environment directory.
 [resources.binds.gitconfig]
 enabled = false
 source = "~/.gitconfig"

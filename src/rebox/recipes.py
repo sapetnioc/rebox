@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import __version__
-from .config import ConfigError, Project, load_toml, sha256_text
+from .config import ConfigError, UserConfig, load_toml, sha256_text
 
 BUILTIN_RECIPES = Path(__file__).resolve().parent / "data" / "recipes"
 
@@ -311,7 +311,7 @@ class BuiltinSource(LocalSource):
         super().__init__(name, BUILTIN_RECIPES, "")
 
     def describe(self) -> str:
-        return f"builtin (rebox {__version__})"
+        return f"builtin {self.root} (rebox {__version__})"
 
     def lock_info(self) -> dict[str, str]:
         return {"source_type": "builtin", "rebox_version": __version__}
@@ -403,12 +403,18 @@ class GitSource(Source):
 SOURCE_KEYS = {"path", "git", "builtin", "ref", "subdir", "enabled", "description"}
 
 
-def load_sources(project: Project, config: dict[str, Any]) -> dict[str, Source]:
-    """Build the ordered source table from a merged ``[sources]`` config."""
+def load_sources(user_config: UserConfig, config: dict[str, Any]) -> dict[str, Source]:
+    """Build the ordered source table from a merged ``[sources]`` config.
+
+    A relative ``path`` is relative to the directory recorded in ``_base`` (set
+    when the file was read), or to the user configuration directory.
+    """
     sources: dict[str, Source] = {}
     for name, spec in config.items():
         if not isinstance(spec, dict):
             raise ConfigError(f"sources.{name} must be a table")
+        spec = dict(spec)
+        base = Path(spec.pop("_base", user_config.dir))
         unknown = set(spec) - SOURCE_KEYS
         if unknown:
             raise ConfigError(f"sources.{name}: unknown keys {sorted(unknown)}; allowed: {sorted(SOURCE_KEYS)}")
@@ -423,12 +429,13 @@ def load_sources(project: Project, config: dict[str, Any]) -> dict[str, Source]:
             sources[name] = BuiltinSource(name)
         elif "path" in spec:
             from .config import expand_path
-            sources[name] = LocalSource(name, expand_path(spec["path"], project.root), spec["path"])
+            sources[name] = LocalSource(name, expand_path(spec["path"], base), spec["path"])
         else:
             sources[name] = GitSource(name, spec["git"], spec.get("ref", "main"), spec.get("subdir", ""),
-                                      project.root / ".sources")
+                                      user_config.sources_cache)
     if not sources:
-        raise ConfigError("No recipe source is configured (add a [sources.<name>] table to rebox-defaults.toml)")
+        raise ConfigError(f"No recipe source is configured (add a [sources.<name>] table to "
+                          f"{user_config.defaults_file})")
     return sources
 
 

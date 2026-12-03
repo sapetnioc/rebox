@@ -10,7 +10,7 @@ import pytest
 
 from rebox import run as run_mod
 from rebox.cli import main
-from rebox.config import ConfigError, Project, load_env
+from rebox.config import ConfigError, UserConfig, load_env
 from rebox.export import export_env, write_lock
 from rebox.build import render_def
 from rebox.recipes import Constraint, RecipeRef, Version, read_locked
@@ -80,10 +80,10 @@ def test_recipe_ref():
 # --------------------------------------------------------------------------- #
 
 @pytest.fixture()
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UserConfig:
     monkeypatch.setattr(run_mod, "apptainer_bin", lambda: "apptainer")
     monkeypatch.setattr(run_mod, "user_systemd_available", lambda: False)
-    monkeypatch.setenv("REBOX_ROOT", str(tmp_path))
+    monkeypatch.setenv("REBOX_CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr("rebox.export.apptainer_version", lambda: "test")
 
     # A git repository holding team recipes in a sub-directory.
@@ -95,7 +95,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "v1")
 
-    write(tmp_path / "rebox-defaults.toml", f"""
+    write(tmp_path / "defaults.toml", f"""
         [sources.builtin]
         path = "recipes"
 
@@ -117,7 +117,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
         [build]
         recipes = ["node", "team:extra"]
     """)
-    return Project(tmp_path)
+    config = UserConfig(tmp_path)
+    config.register("demo", tmp_path / "envs" / "demo")
+    return config
 
 
 def names(env):
@@ -134,7 +136,7 @@ def test_resolution_across_sources(project):
 
 
 def test_unqualified_reference_uses_source_order(project):
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text('[build]\nrecipes = ["tool"]\n')
     assert "builtin:tool@0.5" in names(load_env(project, "demo"))
     path.write_text('[build]\nrecipes = ["team:tool"]\n')
@@ -142,14 +144,14 @@ def test_unqualified_reference_uses_source_order(project):
 
 
 def test_same_name_from_two_sources_is_an_error(project):
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text('[build]\nrecipes = ["tool", "team:extra"]\n')
     with pytest.raises(ConfigError, match="two sources"):
         load_env(project, "demo")
 
 
 def test_unsatisfiable_constraint(project):
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text('[build]\nrecipes = ["base@2", "node"]\n')
     with pytest.raises(ConfigError, match="No version of builtin:base"):
         load_env(project, "demo")
@@ -157,7 +159,7 @@ def test_unsatisfiable_constraint(project):
 
 def test_env_can_add_and_disable_sources(project, tmp_path):
     recipe(tmp_path / "mine" / "own" / "3.0.toml")
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text(textwrap.dedent(f"""
         [sources.team]
         enabled = false
@@ -183,8 +185,8 @@ def test_lock_pins_versions_until_update(project, capsys):
     assert locked[("builtin", "base")].version == Version.parse("1.1.0")
 
     # New versions are published: the lock keeps the environment unchanged...
-    recipe(project.root / "recipes" / "base" / "1.2.0.toml", post="echo base 1.2")
-    repo = project.root / "team-repo"
+    recipe(project.dir / "recipes" / "base" / "1.2.0.toml", post="echo base 1.2")
+    repo = project.dir / "team-repo"
     recipe(repo / "recipes" / "tool" / "1.1.0.toml", post="echo team tool 1.1")
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "v1.1")
@@ -205,8 +207,8 @@ def test_lock_pins_versions_until_update(project, capsys):
 
 def test_update_single_recipe(project):
     write_lock(load_env(project, "demo"))
-    recipe(project.root / "recipes" / "base" / "1.2.0.toml")
-    recipe(project.root / "recipes" / "node" / "1.1.0.toml", requires=["base@1"], args={"NODE": "22"})
+    recipe(project.dir / "recipes" / "base" / "1.2.0.toml")
+    recipe(project.dir / "recipes" / "node" / "1.1.0.toml", requires=["base@1"], args={"NODE": "22"})
     env = load_env(project, "demo", refresh={"node"})
     assert "builtin:node@1.1.0" in names(env) and "builtin:base@1.1.0" in names(env)
     assert env.recipe_args["node"] == {"NODE": "22"}
@@ -214,7 +216,7 @@ def test_update_single_recipe(project):
 
 def test_modified_published_version_is_detected(project):
     write_lock(load_env(project, "demo"))
-    recipe(project.root / "recipes" / "base" / "1.1.0.toml", post="echo tampered")
+    recipe(project.dir / "recipes" / "base" / "1.1.0.toml", post="echo tampered")
     with pytest.raises(ConfigError, match="changed since it was locked"):
         load_env(project, "demo")
     env = load_env(project, "demo", refresh={"base"})  # accepting the change
@@ -223,7 +225,7 @@ def test_modified_published_version_is_detected(project):
 
 def test_lock_follows_sandbox_toml_changes(project):
     write_lock(load_env(project, "demo"))
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text('[build]\nrecipes = ["node", "team:extra", "base@1.0"]\n')
     env = load_env(project, "demo")
     assert "builtin:base@1.0.0" in names(env)
@@ -236,11 +238,11 @@ def test_git_lock_is_reproducible_after_new_commits(project, tmp_path):
     commit = read_locked(env.lock_file)[("team", "tool")].commit
     # Rewrite the published file on the branch (bad practice, but the lock
     # still reads the locked commit) and drop the local mirror.
-    repo = project.root / "team-repo"
+    repo = project.dir / "team-repo"
     recipe(repo / "recipes" / "tool" / "1.0.0.toml", post="echo rewritten")
     git(repo, "commit", "-qam", "rewrite")
     import shutil
-    shutil.rmtree(project.root / ".sources")
+    shutil.rmtree(project.sources_cache)
     env = load_env(project, "demo")
     tool = next(r for r in env.recipes if r.name == "tool")
     assert tool.commit == commit and "echo team tool 1.0" in tool.text
@@ -250,7 +252,7 @@ def test_export_inlines_sources(project, tmp_path):
     env = load_env(project, "demo")
     out = export_env(env, tmp_path / "export")
     assert (out / "recipes" / "team" / "tool" / "1.0.0.toml").is_file()
-    exported = load_env(Project(out), "demo")
+    exported = load_env(project, out)
     assert names(exported) == names(env)
     assert render_def(exported) == render_def(env)
     assert all(e.commit is None for e in read_locked(exported.lock_file).values())

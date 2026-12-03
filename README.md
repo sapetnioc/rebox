@@ -25,17 +25,17 @@ exposes the `rebox` command. rebox can also be a dependency of any Pixi
 environment (`pixi add rebox` in a workspace that lists its channel), then run
 with `pixi run rebox`.
 
-Then create a project, which holds your environments and your own recipes:
+Your defaults and your own recipes live in a per-user configuration
+directory (`~/.config/rebox`), created on first use. Environments can be
+created in any directory and are found by name from anywhere:
 
 ```
-rebox init my-sandboxes --examples     # --examples: add the example environments
-cd my-sandboxes
-```
-
-```
-rebox list                             # recipes (all versions) and environments
+rebox init --examples                  # optional: create the config now, plus
+                                       # the example environments in ./rebox-examples
+rebox list                             # recipe directories, recipes (all versions), environments
 rebox sources --fetch                  # recipe sources (local dirs, git repos)
-rebox new my-env nodejs@1              # scaffold envs/my-env
+rebox new my-env nodejs@1              # create ./my-env and register it as "my-env"
+rebox new other -p ~/work/other        # ... or anywhere else
 rebox build my-env                     # lock versions, build image, install the Pixi workspace
 rebox outdated my-env                  # newer recipe versions available?
 rebox update my-env                    # move to them and rebuild the image
@@ -43,8 +43,11 @@ rebox shell my-env                     # interactive Pixi shell in the sandbox
 rebox run my-env -- python x.py
 rebox export my-env -o ../my-env-spec  # reproducible configuration
 rebox pack my-env                      # offline bundle
-rebox unpack my-env-bundle.tar         # redeploy it (on another machine)
+rebox unpack my-env-bundle.tar         # redeploy and register it (on another machine)
 ```
+
+Every command taking an environment accepts its registered name or the path
+of its directory (`rebox build .` inside it).
 
 ## Host requirements
 
@@ -60,24 +63,47 @@ No root access is needed, neither to build nor to run sandboxes. If your user
 is listed in `/etc/subuid` but `newuidmap` is not installed, builds
 automatically fall back to a root-mapped user namespace.
 
-## Project layout
+## Configuration and environment layout
 
-A project, as created by `rebox init`:
+The user configuration directory is `$REBOX_CONFIG_DIR` if set, otherwise
+`$XDG_CONFIG_HOME/rebox` (`~/.config/rebox` by default):
 
 ```
-rebox-defaults.toml              recipe sources, resources and recipes applied to every environment
-recipes/                   the "local" recipe source: your recipes, <recipe>/<version>.toml
-.sources/                  generated: local mirrors of git recipe sources
-envs/<name>/
-  rebox.toml             recipes + resources of this environment
-  rebox.lock.toml        locked recipe versions (+ build info); commit it
+~/.config/rebox/
+  defaults.toml            recipe sources, resources and recipes applied to every environment
+  recipes/                 the "local" recipe source: your recipes, <recipe>/<version>.toml
+  environments.toml        registry of the environments: name = "directory"
+```
+
+`defaults.toml` is created on first use (or by `rebox init`), with display and
+GPU access enabled if the host has them. `rebox init --force` recreates it
+(the previous one is kept as `defaults.toml.bak`). Local mirrors of git recipe
+sources are a cache: they go to `$REBOX_CACHE_DIR` or `$XDG_CACHE_HOME/rebox`
+(`~/.cache/rebox/sources`) and can be deleted at any time.
+
+An environment is a directory, anywhere, holding a `rebox.toml`:
+
+```
+my-env/
+  rebox.toml               recipes + resources of this environment
+  rebox.lock.toml          locked recipe versions (+ build info); commit it
   workspace/               mounted read-write at /rebox inside the sandbox
     pixi.toml, pixi.lock   the Pixi workspace of the sandbox
   .state/                  generated: image.sif, build.def, persistent home
 ```
 
-rebox finds the project by looking for `rebox-defaults.toml` in the current
-directory and its parents (or `REBOX_ROOT`).
+`rebox new` creates and registers one; `rebox register DIR [--name NAME]`
+registers an existing directory (an export, a git checkout…), `rebox
+unregister NAME` forgets it without deleting anything. `rebox list` shows the
+registered environments with their directories.
+
+Relative paths are relative to the file that contains them: the configuration
+directory for `defaults.toml`, the environment directory for `rebox.toml`.
+
+Projects made by rebox < 0.6 (`rebox-defaults.toml`, `recipes/`, `envs/`) are
+imported with `rebox migrate PROJECT_DIR`: their environments stay in place
+and are registered, their defaults become the user defaults if there are none
+yet, and their local recipes are copied to `~/.config/rebox/recipes`.
 
 `rebox.toml` lives outside the mounted workspace, so code running in the
 sandbox cannot change its own configuration.
@@ -128,12 +154,12 @@ recipes/                       example: a local source
   vscode/1.0.0.toml
 ```
 
-Sources are declared in `rebox-defaults.toml` (and can be added, overridden or
+Sources are declared in `defaults.toml` (and can be added, overridden or
 disabled with `enabled = false` in an environment's `rebox.toml`):
 
 ```toml
 [sources.local]
-path = "recipes"                 # relative to the project root, ~ and ${VAR} allowed
+path = "recipes"                 # relative to the file's directory, ~ and ${VAR} allowed
 
 [sources.builtin]
 builtin = true                   # the recipes shipped with rebox
@@ -144,11 +170,12 @@ ref = "main"                     # branch, tag or commit (default "main")
 subdir = "recipes"               # optional: where the layout starts in the repo
 ```
 
-Git sources are cloned once into `.sources/` (a bare mirror, using your usual
+Git sources are cloned once into `~/.cache/rebox/sources` (a bare mirror, using your usual
 git credentials) and only fetched again by `sources --fetch`, `outdated` and
 `update`, or when a locked commit is missing. `rebox sources` shows
 each source and its current commit; `rebox list` shows every recipe
-with its versions.
+with its versions, and the directories of the local and built-in recipes
+(to read the recipes shipped with rebox).
 
 ### Versions
 
@@ -177,7 +204,7 @@ environment; constraints from several places on the same recipe are combined.
 ### Locking and updating
 
 The first `build` (or `lock`) resolves every recipe and writes
-`envs/NAME/rebox.lock.toml`: source, version, sha256, git commit, path and
+`rebox.lock.toml` in the environment directory: source, version, sha256, git commit, path and
 arguments of each recipe. From then on, builds use exactly these versions,
 even when newer ones are published; editing `rebox.toml` only re-resolves
 what the change requires (e.g. a new recipe, a constraint the locked version
@@ -208,8 +235,8 @@ Rules for writing recipes:
 - HTTP(S) proxy variables of the host are available during the build.
 - Pin versions with `[args]` to keep images reproducible.
 
-Recipes shipped with rebox (source `builtin`; a project's `local` source is
-searched first, so it can override them):
+Recipes shipped with rebox (source `builtin`, in the directory shown by
+`rebox list`; your `local` source is searched first, so it can override them):
 
 | recipe           | content                                                        |
 |------------------|----------------------------------------------------------------|
@@ -227,7 +254,7 @@ searched first, so it can override them):
 ## Environments and resources
 
 ```toml
-# envs/ai-agent/rebox.toml
+# rebox-examples/ai-agent/rebox.toml
 description = "Claude Code agent working on a single project directory"
 
 [build]
@@ -249,10 +276,10 @@ target = "/work"
 mode = "rw"                               # "ro" (default) or "rw"
 optional = false                          # true: skip if the source is missing
 
-[resources.binds.gitconfig]               # bind inherited from rebox-defaults.toml…
+[resources.binds.gitconfig]               # bind inherited from defaults.toml…
 enabled = false                           # …turned off here
 
-[resources.allow.anthropic]               # domain group from rebox-defaults.toml…
+[resources.allow.anthropic]               # domain group from defaults.toml…
 enabled = true                            # …turned on here
 
 [resources.allow.internal]                # a new group
@@ -263,9 +290,9 @@ ports = [443]
 ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}"
 ```
 
-Merging with `rebox-defaults.toml`: tables are merged key by key, values from the
+Merging with `defaults.toml`: tables are merged key by key, values from the
 environment win, lists are replaced. Set `inherit_defaults = false` to ignore
-`rebox-defaults.toml` entirely. `rebox show NAME [--definition]` prints the
+`defaults.toml` entirely. `rebox show NAME [--definition]` prints the
 resolved result.
 
 All resource keys:
@@ -277,7 +304,7 @@ All resource keys:
 | `memory`         | none           | memory limit, swap disabled (`"512M"`, `"4G"`)                  |
 | `pids`           | none           | maximum number of processes                                     |
 | `limits_backend` | `"auto"`       | `auto`, `systemd-run`, `apptainer` or `none` (see below)        |
-| `home`           | `"persistent"` | `persistent`: `envs/NAME/.state/home`; `ephemeral`: new empty home per run |
+| `home`           | `"persistent"` | `persistent`: `ENV_DIR/.state/home`; `ephemeral`: new empty home per run |
 | `writable_tmpfs` | `true`         | writable container filesystem, discarded on exit                |
 | `display`        | `false`*       | access to the graphical server (X11, Wayland), see below        |
 | `gpu`            | `false`*       | GPU access: `true` (auto), `"nvidia"`, `"amd"`, `"dri"`, `false` |
@@ -288,8 +315,8 @@ All resource keys:
 | `apptainer_args` | `[]`           | extra raw `apptainer exec` options                              |
 | `allow.NAME`     |                | `domains`, `ports` (default `[80, 443]`), `allow_private`, `enabled` |
 
-\* `rebox init` sets `display` / `gpu` to `true` in `rebox-defaults.toml`
-when it finds a display / a GPU on the host (override with `--display`,
+\* set to `true` in `defaults.toml` when it is created on a host with a
+display / a GPU (override with `rebox init --force` and `--display`,
 `--no-display`, `--gpu`, `--no-gpu`).
 
 What is always applied: user and mount namespaces, `--containall` (own
@@ -404,12 +431,12 @@ sandbox (own network namespace, lo only)                     host
 
 Domains come from the enabled `[resources.allow.*]` groups. `example.com`
 matches only that name; `*.example.com` matches any subdomain (not the apex).
-`ports` defaults to `[80, 443]`. `rebox-defaults.toml` defines the groups
+`ports` defaults to `[80, 443]`. `defaults.toml` defines the groups
 `conda` (enabled), `pypi`, `npm`, `github`, `anthropic`, `neuro-forge`,
 `vscode-marketplace` and `open-vsx` (disabled; enable them per environment).
 
 Every decision (`ALLOW`, `DENY`, `ERROR` with host and port) is appended to
-`envs/NAME/.state/network.log`, and a summary of refused destinations is
+`ENV_DIR/.state/network.log`, and a summary of refused destinations is
 printed when the session ends: the easiest way to build an allowlist is to
 run once and read the log.
 
@@ -427,7 +454,7 @@ rebox run NAME -- readlink /proc/self/ns/net     # differs from the host's
 readlink /proc/self/ns/net                       # (on the host)
 rebox run NAME --network allowlist -- curl -sS https://example.org
                                                  # CONNECT tunnel failed, response 403
-tail envs/NAME/.state/network.log                # DENY example.org:443 ...
+tail ENV_DIR/.state/network.log                # DENY example.org:443 ...
 ```
 
 ### Limits
@@ -463,7 +490,7 @@ every network mode (`none`, `allowlist`, `host`):
 
 Displays are looked up when the sandbox starts (`DISPLAY`, `WAYLAND_DISPLAY`,
 `XDG_RUNTIME_DIR`, `XAUTHORITY` of the shell running rebox); `rebox show NAME`
-tells what was found. `rebox init` enables `display` in `rebox-defaults.toml`
+tells what was found. `defaults.toml` enables `display` when created
 when it finds one, so turn it off (`display = false`) in environments running
 untrusted code, as the `malware-lab` example does.
 
@@ -498,7 +525,7 @@ run bundles from inside a sandbox. Apptainer mounts images with FUSE, and
   nested sandboxes start as fast as on the host (all network modes work,
   `allowlist` included, nested in each other);
 - without it, the inner rebox still works: it extracts the image to a
-  temporary directory (`envs/NAME/.state/tmp`) at every start, which is slower
+  temporary directory (`ENV_DIR/.state/tmp`) at every start, which is slower
   and needs disk space, and says so.
 
 Building images (`rebox build`) inside a sandbox is not supported. FUSE
@@ -508,7 +535,7 @@ slightly widens the kernel interface reachable from the sandbox: keep
 ## GUI applications (VS Code)
 
 The `vscode` / `vscodium` recipes only need display access
-(see `envs/vscode/rebox.toml`):
+(see the `vscode` example, `rebox init --examples`):
 
 ```toml
 [build]
@@ -529,7 +556,7 @@ visible to VS Code's terminals and Python extension).
   `VSCODIUM_VERSION` and rebuilding.
 - Extensions: enable the `vscode-marketplace` allow group (VS Code) or
   `open-vsx` (VSCodium); check `network.log` if an extension needs more.
-  Extensions are stored in the sandbox home (`envs/NAME/.state/home`).
+  Extensions are stored in the sandbox home (`ENV_DIR/.state/home`).
 - Settings Sync, GitHub sign-in and Copilot need more domains (e.g. the
   `github` group); add them only if you want them.
 
@@ -537,7 +564,7 @@ visible to VS Code's terminals and Python extension).
 
 `rebox shell` opens `pixi shell` on `/rebox/pixi.toml`: the software from
 the recipes is on the `PATH`, together with the Pixi environment. Packages added
-with `pixi add` are stored in `envs/NAME/workspace` and persist across runs.
+with `pixi add` are stored in the environment's `workspace/` directory and persist across runs.
 Installing packages needs network: use `--network allowlist` (the `conda`
 group is enabled by default) or `--network host` (then pass your proxy through
 `resources.env` if you have one).
@@ -547,22 +574,23 @@ add `--no-pixi` to run it directly.
 
 ## Reproducing an environment on another machine
 
-`envs/NAME/rebox.lock.toml` pins every recipe (source, version, sha256, git
+The environment's `rebox.lock.toml` pins every recipe (source, version, sha256, git
 commit) and records build information (hash of the generated definition,
-image and `pixi.lock` hashes, Apptainer version). With the project, the lock
-and access to the sources, `rebox build NAME` rebuilds the same
+image and `pixi.lock` hashes, Apptainer version). With the environment
+directory, the lock, the same defaults and access to the sources, `rebox build NAME` rebuilds the same
 definition on another machine.
 
-`rebox export NAME -o DIR` writes a standalone project in `DIR`:
+`rebox export NAME -o DIR` writes a standalone environment directory `DIR`,
+which does not depend on the user configuration:
 the fully resolved `rebox.toml` (defaults merged in, every recipe pinned with
 `@==version`), a copy of the exact recipe versions it uses as local sources
-(`recipes/<source>/<recipe>/<version>.toml`, so no git access is needed),
+(`DIR/recipes/<source>/<recipe>/<version>.toml`, so no git access is needed),
 the workspace `pixi.toml` / `pixi.lock` and the generated `build.def`. The
 lock file records the rebox version used. On the other machine, with rebox
 installed:
 
 ```
-cd DIR && rebox build NAME
+rebox register DIR && rebox build NAME     # or, without registering: rebox build DIR
 ```
 
 For identical images, pin everything that is fetched at build time:
@@ -579,7 +607,7 @@ others (version and sha256) and also record the rebox version they came from.
 ```
 rebox pack NAME -o NAME-bundle.tar          # on a machine where NAME is built
 rebox unpack NAME-bundle.tar [DIRECTORY]    # on the target machine, offline
-cd NAME-bundle && rebox shell NAME
+rebox shell NAME
 ```
 
 The bundle contains only the environment: the exported configuration (with
@@ -594,8 +622,10 @@ For an offline target, install it from a local copy of the channels (e.g. a
 directory channel made with `pixi publish --to file:///path`, plus the
 conda-forge packages it needs). `rebox unpack` needs no network: it checks the
 manifest and the image checksum, extracts the bundle into a new directory
-(`./<bundle name>` by default) which is a normal rebox project, and prints a
-note if the bundle was made with a different rebox version.
+(`./<bundle name>` by default), which is a normal environment directory, and
+registers it (under another name with `--name NAME`). It prints a note if the
+bundle was made with a different rebox version. Bundles made by rebox < 0.6
+are still accepted.
 
 ## Security notes
 
@@ -642,5 +672,5 @@ pixi run -e test test        # run the tests
 ```
 
 Sources: `src/rebox/` (CLI, configuration, recipe resolution, image build,
-allowlist proxy), `src/rebox/data/` (built-in recipes, `rebox-defaults.toml`
+allowlist proxy), `src/rebox/data/` (built-in recipes, `defaults.toml`
 template, example environments), `tests/`.
