@@ -36,7 +36,7 @@ import tomli_w
 
 from . import __version__
 from .config import SANDBOX_HOME, WORKSPACE_TARGET, ConfigError, SandboxEnv
-from .run import apptainer_bin, prompt_env, shell_argv
+from .run import apptainer_bin, prompt_env
 
 FORMATS = ("sif", "docker-archive", "oci-archive")
 FORMAT_ALIASES = {"apptainer": "sif", "singularity": "sif", "docker": "docker-archive",
@@ -109,9 +109,61 @@ def run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, **kwargs)
 
 
+BASHRC = f"{INFO_DIR}/bashrc"
+
+
 def entry_command(env: SandboxEnv) -> list[str]:
-    """Default command of the container: the same shell as `rebox shell`."""
-    return shell_argv(env)
+    """Default command of the container: an interactive shell with the Pixi environment active.
+
+    Not `pixi shell` as in `rebox shell`: a SIF image is read-only, and pixi
+    may want to write in the workspace.
+    """
+    return ["/bin/bash", "--rcfile", BASHRC, "-i"]
+
+
+def pixi_activation(rootfs: Path, path: str) -> dict[str, str]:
+    """Static activation of the default Pixi environment of the workspace (if installed).
+
+    ``path`` is the PATH before activation. The activation scripts of the
+    packages (etc/conda/activate.d) are sourced by the container shell only.
+    """
+    prefix = f"{WORKSPACE_TARGET}/.pixi/envs/default"
+    if not (rootfs / prefix.lstrip("/") / "conda-meta").is_dir():
+        return {}
+    name = "default"
+    manifest = rootfs / WORKSPACE_TARGET.lstrip("/") / "pixi.toml"
+    try:
+        import tomllib
+        data = tomllib.loads(manifest.read_text())
+        name = str((data.get("workspace") or data.get("project") or {}).get("name") or name)
+    except (OSError, ValueError):
+        pass
+    return {
+        "PATH": f"{prefix}/bin:{path}",
+        "CONDA_PREFIX": prefix,
+        "CONDA_DEFAULT_ENV": name,
+        "PIXI_PROJECT_ROOT": WORKSPACE_TARGET,
+        "PIXI_PROJECT_MANIFEST": f"{WORKSPACE_TARGET}/pixi.toml",
+        "PIXI_PROJECT_NAME": name,
+        "PIXI_ENVIRONMENT_NAME": "default",
+        "PIXI_IN_SHELL": "1",
+    }
+
+
+def bashrc(env: SandboxEnv) -> str:
+    prefix = f"{WORKSPACE_TARGET}/.pixi/envs/default"
+    return f"""\
+# Startup file of the container shell (made by `rebox container`).
+[ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
+[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+# Activation scripts of the packages of the Pixi environment
+for f in {prefix}/etc/conda/activate.d/*.sh; do
+    [ -r "$f" ] && . "$f"
+done
+unset f
+PS1={shlex.quote(env.prompt)}
+unset PROMPT_COMMAND
+"""
 
 
 def sif_system_partition(image: Path) -> int:
@@ -160,14 +212,26 @@ def assemble_rootfs(env: SandboxEnv, rootfs: Path, *, include_home: bool = False
     (info / "rebox.lock.toml").write_text(tomli_w.dumps(lock_data(env)))
     (info / "build.def").write_text(render_def(env))
 
-    # Apptainer metadata: prompt, and the same default shell as `rebox shell`.
+    (info / "bashrc").write_text(bashrc(env))
+
+    # Apptainer metadata: home, prompt, Pixi environment, default shell.
     singularity = rootfs / ".singularity.d"
     if singularity.is_dir():
+        environment = singularity / "env" / "90-environment.sh"
+        if environment.is_file():
+            # The image is read-only: use /home/sandbox only if something
+            # writable is mounted there, otherwise keep Apptainer's home.
+            environment.write_text(environment.read_text().replace(
+                f"export HOME={SANDBOX_HOME}\n",
+                f'if [ -w {SANDBOX_HOME} ]; then export HOME={SANDBOX_HOME}; fi\n'))
         script = singularity / "env" / Path(ENV_SCRIPT).name
         script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text("".join(f"export {k}={shlex.quote(v)}\n" for k, v in prompt_env(env).items()))
+        variables = {**prompt_env(env), **pixi_activation(rootfs, "$PATH")}
+        script.write_text("".join(
+            f'export {k}="{v}"\n' if k == "PATH" else f"export {k}={shlex.quote(v)}\n"
+            for k, v in variables.items()))
         runscript = singularity / "runscript"
-        runscript.write_text("#!/bin/sh\ncd " + WORKSPACE_TARGET + "\n"
+        runscript.write_text("#!/bin/sh\ncd " + WORKSPACE_TARGET + " 2>/dev/null\n"
                              'if [ "$#" -gt 0 ]; then exec "$@"; fi\n'
                              f"exec {shlex.join(entry_command(env))}\n")
         runscript.chmod(0o755)
@@ -231,6 +295,12 @@ def clean_environment(variables: dict[str, str], env: SandboxEnv) -> dict[str, s
     cleaned["REBOX_WORKSPACE"] = WORKSPACE_TARGET
     cleaned.update(prompt_env(env))
     return cleaned
+
+
+def oci_environment(env: SandboxEnv, rootfs: Path) -> dict[str, str]:
+    variables = container_environment(env, rootfs)
+    variables.update(pixi_activation(rootfs, variables["PATH"]))
+    return variables
 
 
 # --------------------------------------------------------------------------- #
@@ -416,7 +486,7 @@ def make_container(env: SandboxEnv, *, output: Path | None = None, fmt: str | No
                              f"pcocc: `pcocc-rs image import sif:{sif.name} {env.name}`)")
         oci = None
         if need_oci:
-            oci = write_oci_layout(rootfs, work / "oci", environment=container_environment(env, rootfs),
+            oci = write_oci_layout(rootfs, work / "oci", environment=oci_environment(env, rootfs),
                                    command=entry_command(env), labels=image_labels(env), tag=image_tag)
             if fmt == "oci-archive":
                 write_oci_archive(oci, output)

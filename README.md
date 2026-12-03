@@ -654,9 +654,12 @@ are still accepted.
 `rebox container` turns the whole environment into one container image: the
 built image plus the installed Pixi workspace (in `/rebox`, ready offline), the
 resolved configuration and lock (in `/opt/rebox`) and, with `--include-home`,
-the persistent home (it may contain credentials). The image starts the same
-shell as `rebox shell`, with the same prompt and environment variables, in
-`/rebox`. The format follows the output name, or `--format`:
+the persistent home (it may contain credentials). The default Pixi
+environment of the workspace is active in every command run in the container
+(`PATH`, `CONDA_PREFIX`…, like `pixi shell`); the default command is an
+interactive bash in `/rebox` that also runs the activation scripts of the
+packages, with the environment's prompt. The format follows the output name,
+or `--format`:
 
 ```
 rebox container NAME -o NAME.sif             # Apptainer/Singularity image: apptainer run NAME.sif
@@ -664,6 +667,13 @@ rebox container NAME -o NAME.tar             # Docker archive: docker load / pod
 rebox container NAME -o NAME.oci.tar         # OCI archive: podman load, skopeo copy oci-archive:...
 rebox container NAME -o NAME.tar --format pcocc   # = docker-archive
 ```
+
+A SIF image is read-only. Its home is `/home/sandbox` only when something
+writable is mounted there; otherwise Apptainer's usual home applies (your host
+home, or a temporary one with `--containall`). To install packages or let
+applications write their settings, run it with a writable overlay, e.g.
+`apptainer run --containall --writable-tmpfs NAME.sif` (changes are lost on
+exit) or `--overlay overlay.img` (kept).
 
 pcocc imports both: `pcocc-rs image import docker-archive:NAME.tar NAME`
 (recommended) or `pcocc-rs image import sif:NAME.sif NAME` (SIF support is

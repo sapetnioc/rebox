@@ -221,7 +221,7 @@ def recorded(config, monkeypatch, tmp_path):
     env = load_env(config, "demo")
     env.image.parent.mkdir(parents=True, exist_ok=True)
     env.image.write_bytes(b"sif")
-    (directory / "workspace" / ".pixi" / "envs").mkdir(parents=True)
+    (directory / "workspace" / ".pixi" / "envs" / "default" / "conda-meta").mkdir(parents=True)
     (directory / ".state" / "home").mkdir()
     (directory / ".state" / "home" / "secret").write_text("token")
     commands: list[list[str]] = []
@@ -235,8 +235,15 @@ def recorded(config, monkeypatch, tmp_path):
             rootfs = Path(cmd[5])
             assert (rootfs / "rebox" / ".pixi" / "envs").is_dir()
             assert (rootfs / "opt" / "rebox" / "rebox.toml").is_file()
-            assert "PS1=" in (rootfs / ct.ENV_SCRIPT).read_text()
-            assert "pixi shell" in (rootfs / ".singularity.d" / "runscript").read_text()
+            script = (rootfs / ct.ENV_SCRIPT).read_text()
+            assert "PS1=" in script
+            assert 'export PATH="/rebox/.pixi/envs/default/bin:$PATH"' in script
+            assert "export CONDA_PREFIX=/rebox/.pixi/envs/default" in script
+            environment = (rootfs / ".singularity.d" / "env" / "90-environment.sh").read_text()
+            assert "if [ -w /home/sandbox ]; then export HOME=/home/sandbox; fi" in environment
+            assert "--rcfile /opt/rebox/bashrc" in (rootfs / ".singularity.d" / "runscript").read_text()
+            bashrc = (rootfs / "opt" / "rebox" / "bashrc").read_text()
+            assert "etc/conda/activate.d/*.sh" in bashrc and "PS1='(demo) \\w\\$ '" in bashrc
             Path(cmd[4]).write_bytes(b"new sif")
     monkeypatch.setattr(ct, "run_cmd", run_cmd)
     return commands
@@ -288,6 +295,11 @@ def test_home_is_included_on_request(config, recorded, monkeypatch, tmp_path):
 
     def spy(rootfs, layout, **kwargs):
         seen.append((rootfs / "home" / "sandbox" / "secret").is_file())
+        env = dict(kwargs["environment"])
+        assert env["PATH"].startswith("/rebox/.pixi/envs/default/bin:/opt/tool/bin:")
+        assert env["CONDA_PREFIX"] == "/rebox/.pixi/envs/default" and env["PIXI_PROJECT_NAME"] == "demo"
+        assert env["HOME"] == "/home/sandbox"
+        assert kwargs["command"] == ["/bin/bash", "--rcfile", "/opt/rebox/bashrc", "-i"]
         return original(rootfs, layout, **kwargs)
     monkeypatch.setattr(ct, "write_oci_layout", spy)
     assert main(["container", "demo", "-o", "a.oci.tar"]) == 0
