@@ -12,17 +12,22 @@ come from conda-forge.
 
 ## Installation
 
-rebox is installed from the conda channel it is published on (see
-[Building and publishing the package](#building-and-publishing-the-package)):
+rebox is published in the neuro-forge conda channel,
+<https://brainvisa.info/neuro-forge> (its dependencies come from conda-forge):
 
 ```
-pixi global install -c <rebox-channel> -c conda-forge rebox
+pixi global install -c https://brainvisa.info/neuro-forge -c conda-forge rebox
 rebox --version
 ```
 
+To install it from another channel (e.g. your own build, see
+[Building and publishing the package](#building-and-publishing-the-package)),
+replace the neuro-forge URL with that channel.
+
 `pixi global` puts rebox and its tools in a private environment and only
 exposes the `rebox` command. rebox can also be a dependency of any Pixi
-environment (`pixi add rebox` in a workspace that lists its channel), then run
+environment (`pixi add rebox` in a workspace that lists
+`https://brainvisa.info/neuro-forge` in its channels), then run
 with `pixi run rebox`.
 
 Your defaults and your own recipes live in a per-user configuration
