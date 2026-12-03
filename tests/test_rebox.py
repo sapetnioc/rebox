@@ -11,7 +11,7 @@ from rebox import run as run_mod
 from rebox.build import render_def
 from rebox.config import (
     ConfigError,
-    Project,
+    UserConfig,
     deep_merge,
     expand_host_vars,
     load_env,
@@ -27,11 +27,11 @@ def write(path: Path, content: str) -> None:
 
 
 @pytest.fixture()
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UserConfig:
     monkeypatch.setattr(run_mod, "apptainer_bin", lambda: "apptainer")
     monkeypatch.setattr(run_mod, "user_systemd_available", lambda: False)
     (tmp_path / "data").mkdir()
-    write(tmp_path / "rebox-defaults.toml", f"""
+    write(tmp_path / "defaults.toml", f"""
         [sources.builtin]
         path = "recipes"
 
@@ -86,7 +86,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
         [resources.binds.data]
         mode = "rw"
     """)
-    return Project(tmp_path)
+    config = UserConfig(tmp_path)
+    config.register("demo", tmp_path / "envs" / "demo")
+    return config
 
 
 def test_deep_merge_overrides_nested_values():
@@ -121,33 +123,33 @@ def test_resources_merge_defaults(project):
 
 
 def test_disable_default_bind_and_inheritance(project):
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text(path.read_text().replace('mode = "rw"', "enabled = false"))
     assert load_env(project, "demo").resources.binds == []
 
-    write(project.env_dir("bare") / "rebox.toml", """
+    write(project.dir / "envs" / "bare" / "rebox.toml", """
         inherit_defaults = false
         [build]
         base_image = "docker://alpine:3"
         recipes = ["base"]
     """)
-    env = load_env(project, "bare")
+    env = load_env(project, project.dir / "envs" / "bare")
     assert env.resources.binds == [] and env.resources.cpus is None
 
 
 def test_unknown_recipe_and_cycle(project):
-    write(project.env_dir("bad") / "rebox.toml", '[build]\nrecipes = ["nope"]\n')
+    write(project.dir / "envs" / "bad" / "rebox.toml", '[build]\nrecipes = ["nope"]\n')
     with pytest.raises(ConfigError, match="Unknown recipe 'nope'"):
-        load_env(project, "bad")
+        load_env(project, project.dir / "envs" / "bad")
     write(project.recipes_dir / "base" / "1.0.0.toml", 'requires = ["agent"]\npost = "true"\n')
     with pytest.raises(ConfigError, match="cycle"):
         load_env(project, "demo")
 
 
 def test_unknown_keys_are_rejected(project):
-    write(project.env_dir("typo") / "rebox.toml", "[resources]\nnetwrok = 'host'\n")
+    write(project.dir / "envs" / "typo" / "rebox.toml", "[resources]\nnetwrok = 'host'\n")
     with pytest.raises(ConfigError, match="unknown keys"):
-        load_env(project, "typo")
+        load_env(project, project.dir / "envs" / "typo")
 
 
 def test_render_def(project):
@@ -185,13 +187,13 @@ def test_export_is_standalone(project, tmp_path):
     assert data["sources"] == {"builtin": {"path": "recipes/builtin"}}
 
     out = export_env(env, tmp_path / "export")
-    exported = load_env(Project(out), "demo")
+    exported = load_env(project, out)
     assert render_def(exported) == render_def(env)
     assert exported.resources.memory_mb == env.resources.memory_mb
 
 
 def test_allowlist_network(project):
-    path = project.env_dir("demo") / "rebox.toml"
+    path = project.dir / "envs" / "demo" / "rebox.toml"
     path.write_text(path.read_text().replace('network = "host"', 'network = "allowlist"') + textwrap.dedent("""
         [resources.allow.github]
         domains = ["github.com", "*.github.com"]
@@ -213,9 +215,9 @@ def test_allowlist_network(project):
 
 
 def test_invalid_allow_domain(project):
-    write(project.env_dir("bad") / "rebox.toml", """
+    write(project.dir / "envs" / "bad" / "rebox.toml", """
         [resources.allow.x]
         domains = ["exa mple.com"]
     """)
     with pytest.raises(ConfigError, match="invalid domain"):
-        load_env(project, "bad")
+        load_env(project, project.dir / "envs" / "bad")

@@ -43,7 +43,7 @@ def render_def(env: SandboxEnv) -> str:
     if agent == "localimage":
         local = Path(ref)
         if not local.is_absolute():
-            local = (env.project.root / local).resolve()
+            local = (env.dir / local).resolve()
         ref = str(local)
 
     lines = [

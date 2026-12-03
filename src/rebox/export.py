@@ -15,14 +15,9 @@ import tomli_w
 
 from . import __version__
 from .build import render_def
-from .config import ConfigError, SandboxEnv
+from .config import ConfigError, SandboxEnv, check_env_name
 from .run import apptainer_bin
 
-DEFAULTS_PLACEHOLDER = """\
-# This project was exported by rebox. Every exported environment is
-# fully resolved (inherit_defaults = false), so no defaults are needed here.
-# Add [build] / [resources] tables to define defaults for new environments.
-"""
 
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -41,13 +36,15 @@ def apptainer_version() -> str:
 
 
 def resolved_sandbox_toml(env: SandboxEnv) -> dict[str, Any]:
-    """A rebox.toml equivalent to ``env`` that does not depend on rebox-defaults.toml.
+    """A rebox.toml equivalent to ``env`` that does not depend on the user defaults.
 
     Every recipe is pinned to its exact version and read from a local copy of
-    its source (``recipes/<source>/``), so no git access is needed.
+    its source (``recipes/<source>/`` in the environment directory), so no git
+    access is needed.
     """
     used_sources = list(dict.fromkeys(r.source for r in env.recipes))
     return {
+        "name": env.name,
         "description": env.description,
         "inherit_defaults": False,
         "sources": {name: {"path": f"recipes/{name}"} for name in used_sources},
@@ -94,19 +91,22 @@ def write_lock(env: SandboxEnv) -> Path:
     return env.lock_file
 
 
-def _relock(out: Path, name: str) -> None:
-    from .config import Project, load_env
-    write_lock(load_env(Project(out), name, check_binds=False))
+def _relock(env: SandboxEnv, out: Path) -> None:
+    from .config import load_env
+    write_lock(load_env(env.config, out, check_binds=False))
 
 
 def export_env(env: SandboxEnv, out: Path) -> Path:
-    """Write a standalone project directory that rebuilds ``env`` identically."""
+    """Write a standalone environment directory that rebuilds ``env`` identically.
+
+    It does not depend on the user configuration: use it in place (``rebox
+    build DIR``) or register it (``rebox register DIR``).
+    """
     if out.exists() and any(out.iterdir()):
         raise ConfigError(f"Output directory {out} is not empty")
     out.mkdir(parents=True, exist_ok=True)
-    from .init import GITIGNORE
-    (out / "rebox-defaults.toml").write_text(DEFAULTS_PLACEHOLDER)
-    (out / ".gitignore").write_text(GITIGNORE)
+    from .init import ENV_GITIGNORE
+    (out / ".gitignore").write_text(ENV_GITIGNORE)
 
     # Exact versions of the recipes used, one local source per original source
     for recipe in env.recipes:
@@ -119,7 +119,7 @@ def export_env(env: SandboxEnv, out: Path) -> Path:
         )
 
     # Environment
-    env_out = out / "envs" / env.name
+    env_out = out
     (env_out / "workspace").mkdir(parents=True)
     (env_out / "rebox.toml").write_text(
         f"# Resolved export of environment '{env.name}' (defaults merged in).\n"
@@ -129,12 +129,12 @@ def export_env(env: SandboxEnv, out: Path) -> Path:
         if (env.workspace / name).is_file():
             shutil.copy2(env.workspace / name, env_out / "workspace" / name)
     (env_out / "build.def").write_text(render_def(env))
-    _relock(out, env.name)
+    _relock(env, out)
     return out
 
 
 BUNDLE_MANIFEST = "rebox-bundle.toml"
-BUNDLE_FORMAT = 1
+BUNDLE_FORMAT = 2  # 1: project layout of rebox < 0.6 (still unpacked)
 
 
 def pack_env(env: SandboxEnv, output: Path, *, include_home: bool = False) -> Path:
@@ -150,7 +150,7 @@ def pack_env(env: SandboxEnv, output: Path, *, include_home: bool = False) -> Pa
     with tempfile.TemporaryDirectory(prefix="rebox-pack-") as tmp:
         stage = Path(tmp) / bundle_name
         export_env(env, stage)
-        env_out = stage / "envs" / env.name
+        env_out = stage
 
         # Built image and installed workspace (including .pixi, valid at /rebox)
         state = env_out / ".state"
@@ -161,7 +161,7 @@ def pack_env(env: SandboxEnv, output: Path, *, include_home: bool = False) -> Pa
         shutil.copytree(env.workspace, env_out / "workspace", symlinks=True)
         if include_home and env.home_dir.is_dir():
             shutil.copytree(env.home_dir, state / "home", symlinks=True)
-        _relock(stage, env.name)  # now records the image checksum too
+        _relock(env, stage)  # now records the image checksum too
 
         (stage / BUNDLE_MANIFEST).write_text(
             "# rebox offline bundle: unpack it with `rebox unpack <bundle>`.\n" + tomli_w.dumps({
@@ -183,7 +183,12 @@ def pack_env(env: SandboxEnv, output: Path, *, include_home: bool = False) -> Pa
 
 
 def unpack_bundle(bundle: Path, target: Path | None = None) -> tuple[Path, dict[str, Any]]:
-    """Extract a bundle made by `rebox pack` into a new project directory."""
+    """Extract a bundle made by `rebox pack` into a new environment directory.
+
+    Bundles of rebox < 0.6 (format 1, a project holding one environment) are
+    converted: the environment directory becomes the target, with the
+    exported recipes inside it.
+    """
     import tomllib
 
     if not bundle.is_file():
@@ -202,9 +207,13 @@ def unpack_bundle(bundle: Path, target: Path | None = None) -> tuple[Path, dict[
             manifest = tomllib.loads(tar.extractfile(f"{top}/{BUNDLE_MANIFEST}").read().decode())
         except (KeyError, AttributeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigError(f"{bundle} is not a rebox bundle (no valid {BUNDLE_MANIFEST})") from exc
-        if manifest.get("format") != BUNDLE_FORMAT:
+        if manifest.get("format") not in (1, BUNDLE_FORMAT):
             raise ConfigError(f"Unsupported bundle format {manifest.get('format')!r} "
                               f"(this rebox reads format {BUNDLE_FORMAT})")
+        try:
+            check_env_name(str(manifest.get("environment", "")))
+        except ConfigError as exc:
+            raise ConfigError(f"{bundle} is not a valid rebox bundle: {exc}") from exc
         target = (target or Path.cwd() / top).resolve()
         if target.exists() and any(target.iterdir()):
             raise ConfigError(f"{target} exists and is not empty")
@@ -219,7 +228,15 @@ def unpack_bundle(bundle: Path, target: Path | None = None) -> tuple[Path, dict[
                         raise ConfigError(f"Unsafe path in bundle: {member.name}")
                 tar.extractall(tmp)
             extracted = Path(tmp) / top
-            image = extracted / "envs" / manifest["environment"] / ".state" / "image.sif"
+            if manifest["format"] == 1:
+                old = extracted
+                extracted = old / "envs" / str(manifest["environment"])
+                if not extracted.is_dir():
+                    raise ConfigError(f"{bundle} is not a valid rebox bundle (environment missing)")
+                if (old / "recipes").is_dir():
+                    (old / "recipes").rename(extracted / "recipes")
+                (old / BUNDLE_MANIFEST).rename(extracted / BUNDLE_MANIFEST)
+            image = extracted / ".state" / "image.sif"
             if not image.is_file() or file_sha256(image) != manifest.get("image_sha256"):
                 raise ConfigError("The image in the bundle is missing or corrupted (sha256 mismatch)")
             if target.exists():
